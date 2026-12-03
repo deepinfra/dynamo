@@ -57,6 +57,9 @@ pub(crate) fn invoke_arguments(body: &str, name: &str, tools: &[Tool]) -> String
             .filter(|p| !p.is_empty());
         if let Some(properties) = properties {
             args = unwrap_wrapper(args, properties);
+            if let Py::Dict(entries) = &mut args {
+                restore_property_names(entries, properties);
+            }
         }
         // DI: vLLM coerces only when `parameters.properties` is a non-empty object. A root that is a
         // `$ref` or a combinator has no such key, so its properties are looked up through the schema.
@@ -309,6 +312,28 @@ fn unwrap_wrapper(args: Py, properties: &Map<String, Value>) -> Py {
         }
     }
     args
+}
+
+/// DI: without a grammar the model writes a parameter named `reminder-minutes` as `reminder_minutes` in the
+/// DSML `name` attribute. A key the schema does not declare is renamed to the one declared property that
+/// differs from it only in `-`/`_`, unless the call already has that property. vLLM returns the key as written.
+fn restore_property_names(entries: &mut [(String, Py)], properties: &Map<String, Value>) {
+    let fold = |name: &str| name.replace('-', "_");
+    for index in 0..entries.len() {
+        let key = &entries[index].0;
+        if properties.contains_key(key) {
+            continue;
+        }
+        let folded = fold(key);
+        let mut matches = properties.keys().filter(|name| fold(name) == folded);
+        let (Some(declared), None) = (matches.next(), matches.next()) else {
+            continue;
+        };
+        if entries.iter().any(|(name, _)| name == declared) {
+            continue;
+        }
+        entries[index].0 = declared.clone();
+    }
 }
 
 /// Coerces every entry whose key `schema` describes; `root` is the tool's whole `parameters` schema.
@@ -1370,6 +1395,53 @@ mod tests {
                 expected,
                 "{name}={value:?}"
             );
+        }
+    }
+
+    /// DI: `-` and `_` in a top-level parameter name are restored to the schema's spelling.
+    #[test]
+    fn a_parameter_name_written_with_the_other_separator_is_restored() {
+        let tools = tool_with(json!({
+            "type": "object",
+            "properties": {
+                "reminder-minutes": {"type": ["integer", "null"]},
+                "X-Target-Temp-C": {"type": "number"},
+                "plain_name": {"type": "string"},
+                "a-b": {"type": "integer"},
+                "a_b": {"type": "string"},
+                "taken": {"type": "integer"},
+                "ta-ken": {"type": "integer"}
+            }
+        }));
+        for (params, expected) in [
+            (
+                param("reminder_minutes", "null", Some("false")),
+                r#"{"reminder-minutes": null}"#,
+            ),
+            // the restored name is the one whose schema coerces the value
+            (
+                param("X_Target_Temp_C", "21.5", Some("true")),
+                r#"{"X-Target-Temp-C": 21.5}"#,
+            ),
+            (
+                param("plain-name", "x", Some("true")),
+                r#"{"plain_name": "x"}"#,
+            ),
+            // a declared name is never touched, also when another property differs only by separator
+            (param("a_b", "7", Some("true")), r#"{"a_b": "7"}"#),
+            (param("a-b", "7", Some("true")), r#"{"a-b": 7}"#),
+            // no declared property matches, or the match is already in the call: left as written
+            (param("un_known", "1", Some("false")), r#"{"un_known": 1}"#),
+            (
+                format!(
+                    "{}\n{}",
+                    param("ta_ken", "1", Some("false")),
+                    param("ta-ken", "2", Some("false"))
+                ),
+                r#"{"ta_ken": 1, "ta-ken": 2}"#,
+            ),
+        ] {
+            assert_eq!(invoke_arguments(&params, "f", &tools), expected, "{params}");
         }
     }
 
