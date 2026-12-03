@@ -50,20 +50,124 @@ impl Py {
 /// `">` of the header and the invoke close, or the end of output for a truncated call) is `body`.
 pub(crate) fn invoke_arguments(body: &str, name: &str, tools: &[Tool]) -> String {
     let mut args = Py::Dict(dsml_parameters(body));
-    let properties = tool_properties(tools, name);
-    if let Some(properties) = properties.filter(|p| !p.is_empty()) {
-        args = unwrap_wrapper(args, properties);
-        if let Py::Dict(entries) = &mut args {
-            coerce_dict(entries, properties);
+    if let Some(root) = tool_schema(tools, name) {
+        let properties = resolve(root, root)
+            .get("properties")
+            .and_then(Value::as_object)
+            .filter(|p| !p.is_empty());
+        if let Some(properties) = properties {
+            args = unwrap_wrapper(args, properties);
+        }
+        // DI: vLLM coerces only when `parameters.properties` is a non-empty object. A root that is a
+        // `$ref` or a combinator has no such key, so its properties are looked up through the schema.
+        if (properties.is_some() || has_indirect_properties(root))
+            && let Py::Dict(entries) = &mut args
+        {
+            coerce_dict(entries, root, root);
         }
     }
     dumps(&args)
 }
 
-/// `find_tool_properties`: the first tool named `name`, its `parameters.properties`.
-fn tool_properties<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Map<String, Value>> {
-    let tool = tools.iter().find(|tool| tool.name == name)?;
-    tool.parameters.get("properties")?.as_object()
+/// `find_tool_properties`: the first tool named `name`, its `parameters` schema.
+fn tool_schema<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Value> {
+    tools
+        .iter()
+        .find(|tool| tool.name == name)
+        .map(|tool| &tool.parameters)
+}
+
+/// Longest `$ref` chain followed, and deepest combinator nesting searched, before giving up.
+const SCHEMA_DEPTH: usize = 16;
+
+/// DI: the target of a document-local `$ref` (`#`, `#/$defs/x`, `#/definitions/a~1b`).
+fn ref_target<'a>(reference: &str, root: &'a Value) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix('#')?;
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    root.pointer(&percent_decode(pointer))
+}
+
+/// A URI fragment's `%XX` escapes decoded; malformed escapes are kept as they are.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// DI: `schema` with its `$ref` chain followed. A schema that is not a reference is returned as is.
+fn resolve<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    let mut current = schema;
+    for _ in 0..SCHEMA_DEPTH {
+        let target = current
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| ref_target(reference, root));
+        match target {
+            Some(target) => current = target,
+            None => break,
+        }
+    }
+    current
+}
+
+/// Whether the root declares properties somewhere other than its own `properties` key.
+fn has_indirect_properties(root: &Value) -> bool {
+    root.get("$ref").is_some()
+        || ["allOf", "anyOf", "oneOf"]
+            .iter()
+            .any(|field| root.get(field).is_some_and(Value::is_array))
+}
+
+/// DI: the schema that applies to `key` of an object described by `schema`: its own `properties`, the
+/// `properties` of an `allOf`/`anyOf`/`oneOf` member, or an `additionalProperties` schema.
+fn property_schema<'a>(
+    schema: &'a Value,
+    key: &str,
+    root: &'a Value,
+    depth: usize,
+) -> Option<&'a Value> {
+    if depth > SCHEMA_DEPTH {
+        return None;
+    }
+    let schema = resolve(schema, root);
+    if let Some(found) = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .and_then(|properties| properties.get(key))
+    {
+        return Some(found);
+    }
+    for field in ["allOf", "anyOf", "oneOf"] {
+        if let Some(Value::Array(members)) = schema.get(field)
+            && let Some(found) = members
+                .iter()
+                .find_map(|member| property_schema(member, key, root, depth + 1))
+        {
+            return Some(found);
+        }
+    }
+    schema
+        .get("additionalProperties")
+        .filter(|additional| additional.is_object())
 }
 
 /// `_dsml_arg_converter(raw, partial=False)`: every parameter matched by vLLM's regex
@@ -178,44 +282,64 @@ fn unwrap_wrapper(args: Py, properties: &Map<String, Value>) -> Py {
     args
 }
 
-fn coerce_dict(entries: &mut [(String, Py)], properties: &Map<String, Value>) -> bool {
+/// Coerces every entry whose key `schema` describes; `root` is the tool's whole `parameters` schema.
+fn coerce_dict(entries: &mut [(String, Py)], schema: &Value, root: &Value) -> bool {
     let mut changed = false;
     for (key, value) in entries.iter_mut() {
-        if let Some(schema) = properties.get(key).filter(|s| s.is_object()) {
-            changed |= coerce_value(value, schema);
+        if let Some(schema) = property_schema(schema, key, root, 0).filter(|s| s.is_object()) {
+            changed |= coerce_value(value, schema, root);
         }
     }
     changed
 }
 
 /// `ParserEngine._coerce_value`; returns whether the value changed.
-fn coerce_value(value: &mut Py, schema: &Value) -> bool {
+///
+/// DI: differs from vLLM where the schema names no type for the value (a `$ref`, a `const`, `{}`, `not`).
+/// vLLM reads such a schema as `string` and turns a parsed number, boolean or `null` into its text. Here
+/// `$ref` and `const` are resolved to their types, and a value whose schema still names no type is kept as
+/// the model wrote it.
+fn coerce_value(value: &mut Py, schema: &Value, root: &Value) -> bool {
     match value {
-        Py::Str(text) => match coerce_to_schema_type(text, &schema_types(schema)) {
-            Some(coerced) => {
-                *value = coerced;
-                true
+        Py::Str(text) => {
+            let SchemaTypes { mut declared, open } = schema_types(schema, root);
+            // a string stays a string unless the schema names another type it can be read as
+            if (open || declared.is_empty()) && !declared.iter().any(|t| t == "string") {
+                declared.push("string".to_string());
             }
-            None => false,
-        },
-        Py::Dict(entries) => match schema.get("properties").and_then(Value::as_object) {
-            Some(properties) => coerce_dict(entries, properties),
-            None => false,
-        },
-        Py::List(items) => match schema.get("items").filter(|s| s.is_object()) {
-            Some(items_schema) => {
-                let mut changed = false;
-                for item in items.iter_mut() {
-                    changed |= coerce_value(item, items_schema);
+            match coerce_to_schema_type(text, &declared) {
+                Some(coerced) => {
+                    *value = coerced;
+                    true
                 }
-                changed
+                None => false,
             }
-            None => false,
-        },
+        }
+        Py::Dict(entries) => coerce_dict(entries, schema, root),
+        Py::List(items) => {
+            let schema = resolve(schema, root);
+            let items_schema = schema.get("items").filter(|s| s.is_object());
+            let prefix = schema.get("prefixItems").and_then(Value::as_array);
+            let mut changed = false;
+            for (index, item) in items.iter_mut().enumerate() {
+                let item_schema = prefix
+                    .and_then(|prefix| prefix.get(index))
+                    .filter(|s| s.is_object())
+                    .or(items_schema);
+                if let Some(item_schema) = item_schema {
+                    changed |= coerce_value(item, item_schema, root);
+                }
+            }
+            changed
+        }
         _ => {
+            let SchemaTypes { declared, open } = schema_types(schema, root);
+            if declared.is_empty() || open {
+                // nothing says the model's JSON value is the wrong type
+                return false;
+            }
             let as_str = dumps(value);
-            let coerced =
-                coerce_to_schema_type(&as_str, &schema_types(schema)).unwrap_or(Py::Str(as_str));
+            let coerced = coerce_to_schema_type(&as_str, &declared).unwrap_or(Py::Str(as_str));
             if coerced == *value {
                 false
             } else {
@@ -226,59 +350,91 @@ fn coerce_value(value: &mut Py, schema: &Value) -> bool {
     }
 }
 
-/// `extract_types_from_schema`.
-fn schema_types(schema: &Value) -> Vec<String> {
-    let mut types = Vec::new();
-    collect_schema_types(schema, &mut types);
-    if types.is_empty() {
-        types.push("string".to_string());
-    }
+/// The JSON types a schema names, and whether it also admits values it does not name a type for.
+struct SchemaTypes {
+    declared: Vec<String>,
+    open: bool,
+}
+
+/// `extract_types_from_schema`, without vLLM's `string` default for a schema that names no type.
+fn schema_types(schema: &Value, root: &Value) -> SchemaTypes {
+    let mut types = SchemaTypes {
+        declared: Vec::new(),
+        open: false,
+    };
+    collect_schema_types(schema, root, &mut types, 0);
     types
 }
 
-fn collect_schema_types(schema: &Value, types: &mut Vec<String>) {
-    let Some(schema) = schema.as_object() else {
-        types.push("string".to_string());
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_f64() => "number",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Adds the types `schema` names to `types`; a schema (or union member) that names none marks it open.
+fn collect_schema_types(schema: &Value, root: &Value, types: &mut SchemaTypes, depth: usize) {
+    let Some(object) = schema.as_object() else {
+        types.open = true;
         return;
     };
-    let mut add = |t: &str| {
-        if !types.iter().any(|known| known == t) {
-            types.push(t.to_string());
+    if depth > SCHEMA_DEPTH {
+        types.open = true;
+        return;
+    }
+    let before = types.declared.len();
+    let mut named = false;
+    let add = |t: &str, declared: &mut Vec<String>| {
+        if !declared.iter().any(|known| known == t) {
+            declared.push(t.to_string());
         }
     };
-    match schema.get("type") {
-        Some(Value::String(t)) => add(t),
-        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).for_each(&mut add),
-        _ => {}
-    }
-    if let Some(Value::Array(values)) = schema.get("enum") {
-        for value in values {
-            add(match value {
-                Value::Null => "null",
-                Value::Bool(_) => "boolean",
-                Value::Number(n) if n.is_f64() => "number",
-                Value::Number(_) => "integer",
-                Value::String(_) => "string",
-                Value::Array(_) => "array",
-                Value::Object(_) => "object",
-            });
+    match object.get("type") {
+        Some(Value::String(t)) => {
+            add(t, &mut types.declared);
+            named = true;
         }
-    }
-    for choice_field in ["anyOf", "oneOf", "allOf"] {
-        if let Some(Value::Array(choices)) = schema.get(choice_field) {
-            for choice in choices {
-                let mut nested = Vec::new();
-                collect_schema_types(choice, &mut nested);
-                if nested.is_empty() {
-                    nested.push("string".to_string());
-                }
-                for t in nested {
-                    if !types.contains(&t) {
-                        types.push(t);
-                    }
-                }
+        Some(Value::Array(list)) => {
+            for t in list.iter().filter_map(Value::as_str) {
+                add(t, &mut types.declared);
+                named = true;
             }
         }
+        _ => {}
+    }
+    if let Some(Value::Array(values)) = object.get("enum") {
+        for value in values {
+            add(json_type_name(value), &mut types.declared);
+            named = true;
+        }
+    }
+    if let Some(value) = object.get("const") {
+        add(json_type_name(value), &mut types.declared);
+        named = true;
+    }
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+        match ref_target(reference, root) {
+            Some(target) => collect_schema_types(target, root, types, depth + 1),
+            None => types.open = true,
+        }
+        named = true;
+    }
+    for choice_field in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(choices)) = object.get(choice_field) {
+            for choice in choices {
+                collect_schema_types(choice, root, types, depth + 1);
+                named = true;
+            }
+        }
+    }
+    if !named && types.declared.len() == before {
+        types.open = true;
     }
 }
 
@@ -823,7 +979,9 @@ mod tests {
                 r#"{"a": [1, 2, "x", 3.5]}"#,
             ),
             ("a", "[1, 2]", Some("true"), r#"{"a": [1, 2]}"#),
-            ("any", "7", Some("false"), r#"{"any": "7"}"#),
+            // DI: vLLM returns "7" here; an untyped schema no longer turns a number into text
+            ("any", "7", Some("false"), r#"{"any": 7}"#),
+            ("any", "7", Some("true"), r#"{"any": "7"}"#),
             ("any", r#"{"a": 1}"#, Some("false"), r#"{"any": {"a": 1}}"#),
             ("nul", "null", Some("false"), r#"{"nul": null}"#),
             ("nul", "null", Some("true"), r#"{"nul": null}"#),
@@ -855,6 +1013,259 @@ mod tests {
             r#"{"n": 4.0}"#,
             "no tools"
         );
+    }
+
+    fn tool_with(parameters: Value) -> Vec<Tool> {
+        vec![Tool {
+            name: "f".into(),
+            description: None,
+            parameters,
+            strict: None,
+        }]
+    }
+
+    /// DI: a property whose type is not written on it keeps the JSON value the model produced, and a
+    /// `$ref` or `const` is read for its type. These are the shapes OpenRouter's tool-call schema fuzz
+    /// benchmark sends (`$ref`, `$defs`/`definitions`, `const`, `{}`, `not`, nullable `const`).
+    #[test]
+    fn values_keep_their_json_type_when_the_schema_type_is_indirect() {
+        let tools = tool_with(json!({
+            "type": "object",
+            "$defs": {
+                "qty": {"type": "integer"},
+                "flag": {"type": "boolean"},
+                "nothing": {"type": "null"},
+                "chain": {"$ref": "#/$defs/qty"},
+                "a/b": {"type": "number"},
+                "timer": {"type": "object", "properties": {"stop_after": {"$ref": "#/$defs/nothing"}}},
+                "node": {"type": "object", "properties": {
+                    "value": {"type": "integer"}, "next": {"$ref": "#/$defs/node"}}}
+            },
+            "definitions": {"version": {"const": 1.5}, "cached": {"const": false}},
+            "properties": {
+                "ref_int": {"$ref": "#/$defs/qty"},
+                "ref_chain": {"$ref": "#/$defs/chain"},
+                "ref_bool": {"$ref": "#/$defs/flag"},
+                "ref_escaped": {"$ref": "#/$defs/a~1b"},
+                "ref_encoded": {"$ref": "#/$defs/a%7E1b"},
+                "ref_missing": {"$ref": "#/$defs/absent"},
+                "ref_described": {"$ref": "#/$defs/qty", "description": "with a sibling"},
+                "ref_object": {"$ref": "#/$defs/timer"},
+                "list": {"$ref": "#/$defs/node"},
+                "const_number": {"$ref": "#/definitions/version"},
+                "const_bool": {"$ref": "#/definitions/cached"},
+                "const_int": {"const": -1},
+                "nullable_const": {"anyOf": [{"const": -1}, {"type": "null"}]},
+                "not_string": {"not": {"type": "string"}},
+                "untyped": {},
+                "described": {"description": "no type"},
+                "open_union": {"anyOf": [{"type": "integer"}, {}]},
+                "untyped_object": {"type": "object", "properties": {"amount": {}}},
+                "untyped_items": {"type": "array", "items": {}},
+                "tuple": {"type": "array", "prefixItems": [{"type": "string"}, {"$ref": "#/$defs/qty"}]},
+                "map": {"type": "object", "additionalProperties": {"$ref": "#/$defs/qty"}},
+                "merged": {"allOf": [
+                    {"type": "object", "properties": {"count": {"type": "integer"}}},
+                    {"type": "object", "properties": {"label": {"type": "string"}}}]}
+            }
+        }));
+        for (name, value, string, expected) in [
+            // the model writes JSON (string="false"): nothing is turned into text
+            (
+                "ref_int",
+                "735774675",
+                Some("false"),
+                r#"{"ref_int": 735774675}"#,
+            ),
+            (
+                "ref_chain",
+                "-4250",
+                Some("false"),
+                r#"{"ref_chain": -4250}"#,
+            ),
+            ("ref_bool", "false", Some("false"), r#"{"ref_bool": false}"#),
+            (
+                "ref_escaped",
+                "125.75",
+                Some("false"),
+                r#"{"ref_escaped": 125.75}"#,
+            ),
+            ("ref_missing", "7", Some("false"), r#"{"ref_missing": 7}"#),
+            (
+                "ref_described",
+                "3",
+                Some("false"),
+                r#"{"ref_described": 3}"#,
+            ),
+            (
+                "ref_object",
+                r#"{"stop_after": null}"#,
+                Some("false"),
+                r#"{"ref_object": {"stop_after": null}}"#,
+            ),
+            (
+                "const_number",
+                "1.5",
+                Some("false"),
+                r#"{"const_number": 1.5}"#,
+            ),
+            (
+                "const_bool",
+                "false",
+                Some("false"),
+                r#"{"const_bool": false}"#,
+            ),
+            ("const_int", "-1", Some("false"), r#"{"const_int": -1}"#),
+            (
+                "nullable_const",
+                "-1",
+                Some("false"),
+                r#"{"nullable_const": -1}"#,
+            ),
+            (
+                "nullable_const",
+                "null",
+                Some("false"),
+                r#"{"nullable_const": null}"#,
+            ),
+            (
+                "not_string",
+                "-2500",
+                Some("false"),
+                r#"{"not_string": -2500}"#,
+            ),
+            ("untyped", "-31", Some("false"), r#"{"untyped": -31}"#),
+            ("untyped", "null", Some("false"), r#"{"untyped": null}"#),
+            ("untyped", "true", Some("false"), r#"{"untyped": true}"#),
+            ("described", "0.5", Some("false"), r#"{"described": 0.5}"#),
+            (
+                "open_union",
+                "true",
+                Some("false"),
+                r#"{"open_union": true}"#,
+            ),
+            (
+                "untyped_object",
+                r#"{"amount": -31}"#,
+                Some("false"),
+                r#"{"untyped_object": {"amount": -31}}"#,
+            ),
+            (
+                "untyped_items",
+                "[1843920175529104, null, false]",
+                Some("false"),
+                r#"{"untyped_items": [1843920175529104, null, false]}"#,
+            ),
+            // the model writes text (string="true"): a resolved type still converts it
+            (
+                "ref_int",
+                "735774675",
+                Some("true"),
+                r#"{"ref_int": 735774675}"#,
+            ),
+            ("ref_bool", "false", Some("true"), r#"{"ref_bool": false}"#),
+            (
+                "ref_encoded",
+                "125.75",
+                Some("true"),
+                r#"{"ref_encoded": 125.75}"#,
+            ),
+            (
+                "const_number",
+                "1.5",
+                Some("true"),
+                r#"{"const_number": 1.5}"#,
+            ),
+            (
+                "const_bool",
+                "false",
+                Some("true"),
+                r#"{"const_bool": false}"#,
+            ),
+            (
+                "nullable_const",
+                "-1",
+                Some("true"),
+                r#"{"nullable_const": -1}"#,
+            ),
+            ("open_union", "7", Some("true"), r#"{"open_union": 7}"#),
+            (
+                "open_union",
+                "seven",
+                Some("true"),
+                r#"{"open_union": "seven"}"#,
+            ),
+            // text stays text where the schema names no other type
+            ("untyped", "-31", Some("true"), r#"{"untyped": "-31"}"#),
+            (
+                "not_string",
+                "abc",
+                Some("true"),
+                r#"{"not_string": "abc"}"#,
+            ),
+            ("ref_missing", "7", Some("true"), r#"{"ref_missing": "7"}"#),
+            // nested schemas are followed through $ref, prefixItems, additionalProperties and allOf
+            (
+                "ref_object",
+                r#"{"stop_after": "null"}"#,
+                Some("false"),
+                r#"{"ref_object": {"stop_after": null}}"#,
+            ),
+            (
+                "list",
+                r#"{"value": "1", "next": {"value": "2", "next": {"value": 3}}}"#,
+                Some("false"),
+                r#"{"list": {"value": 1, "next": {"value": 2, "next": {"value": 3}}}}"#,
+            ),
+            (
+                "tuple",
+                r#"[5, "6"]"#,
+                Some("false"),
+                r#"{"tuple": ["5", 6]}"#,
+            ),
+            (
+                "map",
+                r#"{"x_signups": "-12", "x_refunds": 340}"#,
+                Some("false"),
+                r#"{"map": {"x_signups": -12, "x_refunds": 340}}"#,
+            ),
+            (
+                "merged",
+                r#"{"count": "2", "label": 3}"#,
+                Some("false"),
+                r#"{"merged": {"count": 2, "label": "3"}}"#,
+            ),
+        ] {
+            let body = format!("\n{}\n", param(name, value, string));
+            assert_eq!(
+                invoke_arguments(&body, "f", &tools),
+                expected,
+                "{name}={value:?} string={string:?}"
+            );
+        }
+    }
+
+    /// DI: a root schema that is a `$ref` or an `allOf` has no `properties` key of its own.
+    #[test]
+    fn root_properties_are_found_through_a_ref_or_a_combinator() {
+        let by_ref = tool_with(json!({
+            "$ref": "#/$defs/args",
+            "$defs": {"args": {"type": "object", "properties": {"count": {"type": "integer"}}}}
+        }));
+        let by_all_of = tool_with(json!({
+            "allOf": [{"type": "object", "properties": {"count": {"type": "integer"}}}]
+        }));
+        let body = param("count", "12", Some("true"));
+        assert_eq!(invoke_arguments(&body, "f", &by_ref), r#"{"count": 12}"#);
+        assert_eq!(invoke_arguments(&body, "f", &by_all_of), r#"{"count": 12}"#);
+        // a self-referencing schema ends the walk instead of looping
+        let looping = tool_with(json!({
+            "type": "object",
+            "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}},
+            "properties": {"x": {"$ref": "#/$defs/a"}}
+        }));
+        let body = param("x", "5", Some("false"));
+        assert_eq!(invoke_arguments(&body, "f", &looping), r#"{"x": 5}"#);
     }
 
     #[test]
