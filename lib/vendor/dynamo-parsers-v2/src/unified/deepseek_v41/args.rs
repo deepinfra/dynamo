@@ -137,16 +137,26 @@ fn has_indirect_properties(root: &Value) -> bool {
             .any(|field| root.get(field).is_some_and(Value::is_array))
 }
 
+/// What an object schema says about one of its keys.
+enum PropertySchema<'a> {
+    Found(&'a Value),
+    /// `anyOf`/`oneOf` members describe the key differently (a tagged union); which one applies depends on
+    /// the rest of the object, so the value is left as the model wrote it.
+    Ambiguous,
+    Missing,
+}
+
 /// DI: the schema that applies to `key` of an object described by `schema`: its own `properties`, the
-/// `properties` of an `allOf`/`anyOf`/`oneOf` member, or an `additionalProperties` schema.
+/// `properties` of an `allOf` member or of the `anyOf`/`oneOf` members when they agree, or an
+/// `additionalProperties` schema.
 fn property_schema<'a>(
     schema: &'a Value,
     key: &str,
     root: &'a Value,
     depth: usize,
-) -> Option<&'a Value> {
+) -> PropertySchema<'a> {
     if depth > SCHEMA_DEPTH {
-        return None;
+        return PropertySchema::Missing;
     }
     let schema = resolve(schema, root);
     if let Some(found) = schema
@@ -154,20 +164,39 @@ fn property_schema<'a>(
         .and_then(Value::as_object)
         .and_then(|properties| properties.get(key))
     {
-        return Some(found);
+        return PropertySchema::Found(found);
     }
-    for field in ["allOf", "anyOf", "oneOf"] {
-        if let Some(Value::Array(members)) = schema.get(field)
-            && let Some(found) = members
-                .iter()
-                .find_map(|member| property_schema(member, key, root, depth + 1))
-        {
-            return Some(found);
+    if let Some(Value::Array(members)) = schema.get("allOf") {
+        for member in members {
+            match property_schema(member, key, root, depth + 1) {
+                PropertySchema::Missing => {}
+                known => return known,
+            }
         }
     }
-    schema
-        .get("additionalProperties")
-        .filter(|additional| additional.is_object())
+    for field in ["anyOf", "oneOf"] {
+        let Some(Value::Array(members)) = schema.get(field) else {
+            continue;
+        };
+        let mut found: Option<&'a Value> = None;
+        for member in members {
+            match property_schema(member, key, root, depth + 1) {
+                PropertySchema::Missing => {}
+                PropertySchema::Ambiguous => return PropertySchema::Ambiguous,
+                PropertySchema::Found(candidate) => match found {
+                    Some(first) if first != candidate => return PropertySchema::Ambiguous,
+                    _ => found = Some(candidate),
+                },
+            }
+        }
+        if let Some(found) = found {
+            return PropertySchema::Found(found);
+        }
+    }
+    match schema.get("additionalProperties") {
+        Some(additional) if additional.is_object() => PropertySchema::Found(additional),
+        _ => PropertySchema::Missing,
+    }
 }
 
 /// `_dsml_arg_converter(raw, partial=False)`: every parameter matched by vLLM's regex
@@ -286,7 +315,9 @@ fn unwrap_wrapper(args: Py, properties: &Map<String, Value>) -> Py {
 fn coerce_dict(entries: &mut [(String, Py)], schema: &Value, root: &Value) -> bool {
     let mut changed = false;
     for (key, value) in entries.iter_mut() {
-        if let Some(schema) = property_schema(schema, key, root, 0).filter(|s| s.is_object()) {
+        if let PropertySchema::Found(schema) = property_schema(schema, key, root, 0)
+            && schema.is_object()
+        {
             changed |= coerce_value(value, schema, root);
         }
     }
@@ -1266,6 +1297,80 @@ mod tests {
         }));
         let body = param("x", "5", Some("false"));
         assert_eq!(invoke_arguments(&body, "f", &looping), r#"{"x": 5}"#);
+    }
+
+    /// DI: in a tagged union the same key has a different type in each branch, so no branch is picked and
+    /// the value keeps the JSON type the model gave it. Branches that agree are still used.
+    #[test]
+    fn a_key_typed_differently_by_union_branches_is_left_alone() {
+        let tools = tool_with(json!({
+            "type": "object",
+            "$defs": {"qty": {"type": "integer"}},
+            "properties": {
+                "entry": {"oneOf": [
+                    {"type": "object", "properties": {
+                        "type": {"const": "note"}, "value": {"type": "string"}}},
+                    {"type": "object", "properties": {
+                        "type": {"const": "adjustment_cents"}, "value": {"type": "integer"}}},
+                    {"type": "object", "properties": {
+                        "type": {"const": "yes_no"}, "value": {"type": "boolean"}}},
+                    {"type": "object", "properties": {
+                        "type": {"const": "divider"}, "value": {"type": "null"}}}
+                ]},
+                "nullable": {"anyOf": [
+                    {"type": "object", "properties": {"count": {"type": "integer"}}},
+                    {"type": "null"}]},
+                "agreeing": {"anyOf": [
+                    {"type": "object", "properties": {"count": {"$ref": "#/$defs/qty"}, "a": {}}},
+                    {"type": "object", "properties": {"count": {"$ref": "#/$defs/qty"}, "b": {}}}]},
+                "nested": {"allOf": [{"oneOf": [
+                    {"type": "object", "properties": {"value": {"type": "string"}}},
+                    {"type": "object", "properties": {"value": {"type": "integer"}}}]}],
+                    "additionalProperties": {"type": "string"}}
+            }
+        }));
+        for (name, value, expected) in [
+            (
+                "entry",
+                r#"{"type": "adjustment_cents", "value": 125000}"#,
+                r#"{"entry": {"type": "adjustment_cents", "value": 125000}}"#,
+            ),
+            (
+                "entry",
+                r#"{"type": "yes_no", "value": true}"#,
+                r#"{"entry": {"type": "yes_no", "value": true}}"#,
+            ),
+            (
+                "entry",
+                r#"{"type": "divider", "value": null}"#,
+                r#"{"entry": {"type": "divider", "value": null}}"#,
+            ),
+            (
+                "entry",
+                r#"{"type": "note", "value": "125000"}"#,
+                r#"{"entry": {"type": "note", "value": "125000"}}"#,
+            ),
+            // one branch describes the key, or every branch describes it the same way: coerced as before
+            (
+                "nullable",
+                r#"{"count": "3"}"#,
+                r#"{"nullable": {"count": 3}}"#,
+            ),
+            (
+                "agreeing",
+                r#"{"count": "3"}"#,
+                r#"{"agreeing": {"count": 3}}"#,
+            ),
+            // an ambiguous key does not fall back to `additionalProperties`
+            ("nested", r#"{"value": 7}"#, r#"{"nested": {"value": 7}}"#),
+        ] {
+            let body = format!("\n{}\n", param(name, value, Some("false")));
+            assert_eq!(
+                invoke_arguments(&body, "f", &tools),
+                expected,
+                "{name}={value:?}"
+            );
+        }
     }
 
     #[test]
