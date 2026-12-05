@@ -43,7 +43,7 @@ class MediaSizeError(UrlValidationError):
 
 # Size cap for a ``data:`` URL, which carries its whole payload inline.
 DYN_MM_MAX_DATA_URL_MB: Final = "DYN_MM_MAX_DATA_URL_MB"
-DEFAULT_MAX_DATA_URL_MB: Final = 16
+DEFAULT_MAX_DATA_URL_MB: Final = 34
 
 
 def max_data_url_bytes() -> int:
@@ -293,9 +293,8 @@ async def validate_url(url: str, policy: UrlValidationPolicy) -> str:
             size = len(url.encode("utf-8", "surrogatepass"))
         if size > limit:
             raise MediaSizeError(
-                f"data: URL is {size} bytes, exceeds the {limit}-byte limit. "
-                f"To raise the limit, set {DYN_MM_MAX_DATA_URL_MB} (in megabytes) "
-                "on both the frontend and the workers."
+                f"data: URL is {size} bytes (base64-encoded), "
+                f"exceeds the {limit}-byte limit."
             )
         return url
 

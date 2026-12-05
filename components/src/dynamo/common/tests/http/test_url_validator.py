@@ -189,9 +189,8 @@ async def test_validate_url_rejects_oversized_data_url(monkeypatch) -> None:
         UrlValidationError, match="exceeds the 1048576-byte limit"
     ) as exc_info:
         await validate_url(_data_url(_MIB + 1), STRICT_HTTPS)
-    assert (
-        "To raise the limit, set DYN_MM_MAX_DATA_URL_MB (in megabytes) "
-        "on both the frontend and the workers." in str(exc_info.value)
+    assert str(exc_info.value) == (
+        "data: URL is 1048577 bytes (base64-encoded), exceeds the 1048576-byte limit."
     )
 
 
@@ -213,16 +212,16 @@ async def test_validate_url_measures_data_url_with_lone_surrogate() -> None:
 
 def test_max_data_url_bytes_defaults_when_unset_or_blank(monkeypatch) -> None:
     monkeypatch.delenv("DYN_MM_MAX_DATA_URL_MB", raising=False)
-    assert url_validator.max_data_url_bytes() == 16 * _MIB
+    assert url_validator.max_data_url_bytes() == 34 * _MIB
     monkeypatch.setenv("DYN_MM_MAX_DATA_URL_MB", " ")
-    assert url_validator.max_data_url_bytes() == 16 * _MIB
+    assert url_validator.max_data_url_bytes() == 34 * _MIB
 
 
 @pytest.mark.parametrize("raw", ["abc", "1.5", "0", "-1"])
 def test_max_data_url_bytes_falls_back_on_bad_value(monkeypatch, caplog, raw) -> None:
     monkeypatch.setenv("DYN_MM_MAX_DATA_URL_MB", raw)
     with caplog.at_level(logging.WARNING, logger=url_validator.__name__):
-        assert url_validator.max_data_url_bytes() == 16 * _MIB
+        assert url_validator.max_data_url_bytes() == 34 * _MIB
     assert "DYN_MM_MAX_DATA_URL_MB" in caplog.text
 
 

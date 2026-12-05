@@ -46,7 +46,7 @@ const MEDIA_UNSUPPORTED: &str = "Unsupported media content part type";
 // name and default in sync with the Python counterpart
 // (components/src/dynamo/common/http/url_validator.py::max_data_url_bytes).
 const MAX_DATA_URL_MB_ENV: &str = "DYN_MM_MAX_DATA_URL_MB";
-const DEFAULT_MAX_DATA_URL_MB: usize = 16;
+const DEFAULT_MAX_DATA_URL_MB: usize = 34;
 
 /// Size cap in bytes for a `data:` URL, from `DYN_MM_MAX_DATA_URL_MB`.
 ///

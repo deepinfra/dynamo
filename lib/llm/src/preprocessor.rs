@@ -4362,9 +4362,7 @@ impl OpenAIPreprocessor {
                             let limit = max_data_url_bytes();
                             if size > limit {
                                 let message = format!(
-                                    "{type_str} data: URL is {size} bytes, exceeds the {limit}-byte limit. \
-                                     To raise the limit, set DYN_MM_MAX_DATA_URL_MB (in megabytes) on \
-                                     both the frontend and the workers."
+                                    "{type_str} data: URL is {size} bytes (base64-encoded), exceeds the {limit}-byte limit."
                                 );
                                 // The text holds a fixed modality key and two
                                 // numbers, so the 400 body can carry it.
@@ -20166,16 +20164,13 @@ responses_tools: None,
             assert_eq!(dynamo_error.error_type(), ErrorType::InvalidArgument);
             assert!(
                 dynamo_error.message().contains(
-                    "audio_url data: URL is 1048577 bytes, exceeds the 1048576-byte limit"
+                    "audio_url data: URL is 1048577 bytes (base64-encoded), exceeds the 1048576-byte limit."
                 ),
                 "{}",
                 dynamo_error.message()
             );
             assert!(
-                dynamo_error.message().contains(
-                    "To raise the limit, set DYN_MM_MAX_DATA_URL_MB (in megabytes) on both \
-                     the frontend and the workers."
-                ),
+                !dynamo_error.message().contains("DYN_MM_MAX_DATA_URL_MB"),
                 "{}",
                 dynamo_error.message()
             );

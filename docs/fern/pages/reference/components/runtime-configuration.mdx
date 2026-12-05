@@ -349,7 +349,7 @@ with a warning.
 
 | Variable | Default (MiB) | Set on | Scope |
 |---|---:|---|---|
-| `DYN_MM_MAX_DATA_URL_MB` | 16 | Frontend and workers that load data URLs | Each complete encoded data URL, including its prefix and base64 payload. Image-edit references are checked on the worker. |
+| `DYN_MM_MAX_DATA_URL_MB` | 34 | Frontend and workers that load data URLs | Each complete encoded data URL, including its prefix and base64 payload. Image-edit references are checked on the worker. |
 | `DYN_MM_MAX_FILE_SIZE_MB` | 64 | Workers using Dynamo's media loaders | Each remote image, audio, or video download. The image limit also applies to shared-cache hits. |
 
 For image edits, these limits apply alongside the
